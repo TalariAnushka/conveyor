@@ -1,5 +1,5 @@
 -- Reclaim jobs whose lease expired (their worker crashed or stalled).
--- KEYS[1] inflight zset   KEYS[2] scheduled zset   KEYS[3] dead zset
+-- KEYS[1] inflight zset   KEYS[2] scheduled zset   KEYS[3] dead zset   KEYS[4] counters hash
 -- ARGV: now_ms, job_key_prefix, limit, retry_at_ms
 local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[3]))
 local requeued, dead = 0, 0
@@ -22,4 +22,6 @@ for _, id in ipairs(ids) do
     redis.call('HDEL', jk, 'lease_until')
   end
 end
+if requeued > 0 then redis.call('HINCRBY', KEYS[4], 'reclaimed', requeued) end
+if dead > 0 then redis.call('HINCRBY', KEYS[4], 'dead', dead) end
 return {requeued, dead}

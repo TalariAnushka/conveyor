@@ -136,6 +136,7 @@ func (b *Broker) jobKey(id string) string      { return b.jobPrefix() + id }
 func (b *Broker) scheduledKey(q string) string { return b.opt.Prefix + ":q:" + q + ":scheduled" }
 func (b *Broker) inflightKey(q string) string  { return b.opt.Prefix + ":q:" + q + ":inflight" }
 func (b *Broker) deadKey(q string) string      { return b.opt.Prefix + ":q:" + q + ":dead" }
+func (b *Broker) countersKey(q string) string  { return b.opt.Prefix + ":q:" + q + ":counters" }
 func (b *Broker) queuesKey() string            { return b.opt.Prefix + ":queues" }
 func (b *Broker) fenceKey() string             { return b.opt.Prefix + ":fence" }
 func (b *Broker) idemKey(k string) string      { return b.opt.Prefix + ":idem:" + k }
@@ -203,7 +204,8 @@ func (b *Broker) Enqueue(ctx context.Context, req EnqueueRequest) (job *Job, cre
 		useIdem = "1"
 	}
 	v, err := enqueueScript.Run(ctx, b.rdb,
-		[]string{b.jobKey(id), b.scheduledKey(req.Queue), b.queuesKey(), b.idemKey(req.IdempotencyKey)},
+		[]string{b.jobKey(id), b.scheduledKey(req.Queue), b.queuesKey(), b.idemKey(req.IdempotencyKey),
+			b.countersKey(req.Queue)},
 		id, req.Queue, req.Type, string(req.Payload), req.MaxAttempts, ms(now), ms(runAt),
 		int64(b.opt.IdempotencyTTL/time.Second), useIdem)
 	if err != nil {
@@ -300,7 +302,7 @@ func (b *Broker) Ack(ctx context.Context, j *Job, result json.RawMessage) error 
 		result = json.RawMessage("null")
 	}
 	n, err := redisx.Int(ackScript.Run(ctx, b.rdb,
-		[]string{b.jobKey(j.ID), b.inflightKey(j.Queue)},
+		[]string{b.jobKey(j.ID), b.inflightKey(j.Queue), b.countersKey(j.Queue)},
 		j.LeaseToken, j.ID, ms(b.opt.Now()), string(result), int64(b.opt.Retention/time.Second)))
 	if err != nil {
 		return err
@@ -337,7 +339,8 @@ func (b *Broker) Nack(ctx context.Context, j *Job, cause error) (dead bool, err 
 	}
 	retryAt := now.Add(b.Backoff(j.Attempts))
 	n, err := redisx.Int(nackScript.Run(ctx, b.rdb,
-		[]string{b.jobKey(j.ID), b.inflightKey(j.Queue), b.scheduledKey(j.Queue), b.deadKey(j.Queue)},
+		[]string{b.jobKey(j.ID), b.inflightKey(j.Queue), b.scheduledKey(j.Queue), b.deadKey(j.Queue),
+			b.countersKey(j.Queue)},
 		j.LeaseToken, j.ID, ms(now), msg, ms(retryAt)))
 	if err != nil {
 		return false, err
@@ -355,7 +358,7 @@ func (b *Broker) Nack(ctx context.Context, j *Job, cause error) (dead bool, err 
 func (b *Broker) Reap(ctx context.Context, queue string, limit int) (requeued, dead int, err error) {
 	now := b.opt.Now()
 	v, err := reapScript.Run(ctx, b.rdb,
-		[]string{b.inflightKey(queue), b.scheduledKey(queue), b.deadKey(queue)},
+		[]string{b.inflightKey(queue), b.scheduledKey(queue), b.deadKey(queue), b.countersKey(queue)},
 		ms(now), b.jobPrefix(), limit, ms(now))
 	if err != nil {
 		return 0, 0, err
@@ -386,6 +389,8 @@ type QueueStats struct {
 	Delayed  int64  `json:"delayed"`  // scheduled for the future (delays and retry backoff)
 	Inflight int64  `json:"inflight"` // leased by a worker
 	Dead     int64  `json:"dead"`
+	// Running totals since the queue was created, updated atomically with each state change.
+	Totals map[string]int64 `json:"totals"`
 }
 
 // Stats returns counts for every queue.
@@ -406,6 +411,14 @@ func (b *Broker) Stats(ctx context.Context) ([]QueueStats, error) {
 		s.Delayed = total - s.Ready
 		s.Inflight, _ = redisx.Int(b.rdb.Do(ctx, "ZCARD", b.inflightKey(q)))
 		s.Dead, _ = redisx.Int(b.rdb.Do(ctx, "ZCARD", b.deadKey(q)))
+		s.Totals = map[string]int64{"enqueued": 0, "succeeded": 0, "retried": 0, "reclaimed": 0, "dead": 0}
+		if m, err := redisx.StringMap(b.rdb.Do(ctx, "HGETALL", b.countersKey(q))); err == nil {
+			for k, v := range m {
+				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+					s.Totals[k] = n
+				}
+			}
+		}
 		out = append(out, s)
 	}
 	return out, nil

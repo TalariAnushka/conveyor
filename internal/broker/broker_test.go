@@ -301,3 +301,38 @@ func TestValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCountersTrackEveryTransition(t *testing.T) {
+	b, clk := setup(t)
+	for i := 0; i < 3; i++ {
+		enqueue(t, b, broker.EnqueueRequest{Type: "x", MaxAttempts: 1})
+	}
+	// One success, one failure straight to the DLQ (1 attempt), one lost lease reaped to the DLQ.
+	if err := b.Ack(ctx, mustDequeue(t, b, "default", "w"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if dead, err := b.Nack(ctx, mustDequeue(t, b, "default", "w"), errors.New("boom")); err != nil || !dead {
+		t.Fatalf("nack: dead=%v err=%v", dead, err)
+	}
+	mustDequeue(t, b, "default", "w")
+	clk.Advance(11 * time.Second)
+	if _, _, err := b.Reap(ctx, "default", 10); err != nil {
+		t.Fatal(err)
+	}
+	// A retry with attempts left counts as "retried", not "dead".
+	enqueue(t, b, broker.EnqueueRequest{Type: "x", MaxAttempts: 2})
+	if dead, _ := b.Nack(ctx, mustDequeue(t, b, "default", "w"), errors.New("boom")); dead {
+		t.Fatal("job with attempts left was dead-lettered")
+	}
+
+	st, err := b.Stats(ctx)
+	if err != nil || len(st) != 1 {
+		t.Fatalf("stats: %v %v", st, err)
+	}
+	want := map[string]int64{"enqueued": 4, "succeeded": 1, "dead": 2, "retried": 1, "reclaimed": 0}
+	for k, v := range want {
+		if st[0].Totals[k] != v {
+			t.Errorf("%s = %d, want %d (all: %v)", k, st[0].Totals[k], v, st[0].Totals)
+		}
+	}
+}
