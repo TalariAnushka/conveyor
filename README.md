@@ -90,3 +90,10 @@ internal/handlers  built-in job types
 ## Roadmap
 
 Priorities and fair scheduling · cron / recurring jobs · job dependencies (DAGs) · Redis Sentinel failover · rate limits per queue · web dashboard · Raft-based broker to drop the Redis dependency.
+
+## Results (laptop, Docker Compose: nginx + 2 API + 3 workers + Redis)
+
+| Test | Result |
+| --- | --- |
+| Load: 10,000 jobs, 50 concurrent clients | 1,655 jobs/s accepted, p50 29 ms, p95 44 ms, p99 58 ms, drained in 6.05 s, 0 failed |
+| Crash: killed the busiest worker while it held 15 in-flight 20 s jobs | 30/30 jobs succeeded; all 15 interrupted jobs recovered on attempt 2 |
