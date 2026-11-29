@@ -24,6 +24,7 @@ func main() {
 	queue := flag.String("queue", "default", "queue name")
 	payload := flag.String("payload", `{"hello":"world"}`, "JSON payload")
 	wait := flag.Bool("wait", true, "wait until the queue drains")
+	token := flag.String("token", "", "admin token, if the API requires one")
 	flag.Parse()
 
 	body, _ := json.Marshal(map[string]any{"queue": *queue, "type": *typ, "payload": json.RawMessage(*payload)})
@@ -43,7 +44,12 @@ func main() {
 					return
 				}
 				t := time.Now()
-				resp, err := client.Post(*url+"/v1/jobs", "application/json", bytes.NewReader(body))
+				req, _ := http.NewRequest(http.MethodPost, *url+"/v1/jobs", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/json")
+				if *token != "" {
+					req.Header.Set("Authorization", "Bearer "+*token)
+				}
+				resp, err := client.Do(req)
 				lat[k] = time.Since(t)
 				if err != nil || resp.StatusCode != http.StatusAccepted {
 					failed.Add(1)

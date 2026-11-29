@@ -15,3 +15,25 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: docker build -t conveyor .
+
+  deploy:
+    # Redeploys this app on the server after tests pass on main.
+    # Needs the DEPLOY_HOST, DEPLOY_USER and DEPLOY_SSH_KEY secrets (see portfolio-infra);
+    # without them this job does nothing.
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+    steps:
+      - name: Deploy over SSH
+        run: |
+          if [ -z "$DEPLOY_HOST" ]; then echo "No deploy secrets set, skipping."; exit 0; fi
+          mkdir -p ~/.ssh
+          echo "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          ssh-keyscan -H "$DEPLOY_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          ssh -i ~/.ssh/deploy "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd ~/apps/portfolio-infra && ./scripts/deploy.sh conveyor"

@@ -4,11 +4,15 @@
 set -euo pipefail
 API=${API:-http://localhost:8080}
 N=${N:-60}
+# On a deployment with ADMIN_TOKEN set, pass TOKEN=... ; COMPOSE_DIR is where docker-compose.yml lives.
+AUTH=()
+[ -n "${TOKEN:-}" ] && AUTH=(-H "Authorization: Bearer $TOKEN")
+cd "${COMPOSE_DIR:-.}"
 
 echo "==> enqueueing $N jobs that each take 4s"
 ids=()
 for i in $(seq 1 "$N"); do
-  ids+=("$(curl -s -XPOST "$API/v1/jobs" -d '{"type":"sleep","payload":{"ms":4000}}' | jq -r .id)")
+  ids+=("$(curl -s "${AUTH[@]}" -XPOST "$API/v1/jobs" -d '{"type":"sleep","payload":{"ms":4000}}' | jq -r .id)")
 done
 sleep 1
 curl -s "$API/v1/queues" | jq -c '.queues[] | select(.queue=="default")'
