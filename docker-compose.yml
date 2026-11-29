@@ -1,0 +1,49 @@
+# 1 Redis + 2 API replicas behind nginx + 3 workers + Prometheus.
+#   docker compose up --build
+#   docker compose up --scale worker=5    # add workers on the fly
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 10
+
+  api:
+    build: .
+    entrypoint: ["/usr/local/bin/api"]
+    environment:
+      REDIS_ADDR: redis:6379
+      VISIBILITY_TIMEOUT: 15s
+    deploy: { replicas: 2 }
+    depends_on: { redis: { condition: service_healthy } }
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes: ["./deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:8080"]
+    depends_on: [api]
+
+  worker:
+    build: .
+    entrypoint: ["/usr/local/bin/worker"]
+    environment:
+      REDIS_ADDR: redis:6379
+      QUEUES: default,emails,llm
+      CONCURRENCY: "16"
+      VISIBILITY_TIMEOUT: 15s
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+    deploy: { replicas: 3 }
+    stop_grace_period: 35s
+    depends_on: { redis: { condition: service_healthy } }
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    depends_on: [api, worker]
+
+volumes:
+  redis-data:
