@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conveyor · live dashboard</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e8ee; --muted:#9aa3b2; --accent:#5b8cff; --ok:#3fb27f; --warn:#e5a50a; --bad:#e5534b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1000px; margin:0 auto; padding:36px 20px 60px; }
+  h1 { margin:0 0 4px; font-size:26px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 12px; font-weight:600; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  a { color:var(--accent); }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  .tiles { display:grid; grid-template-columns:repeat(5,1fr); gap:12px; margin-bottom:16px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .tile .label { font-size:12px; color:var(--muted); }
+  .tile .value { font-size:26px; font-weight:650; font-variant-numeric:tabular-nums; }
+  .buttons { display:flex; flex-wrap:wrap; gap:10px; }
+  button { background:#232838; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:9px 14px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:8px 10px; border-bottom:1px solid var(--line); }
+  th:first-child, td:first-child { text-align:left; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  canvas { width:100%; height:140px; display:block; }
+  .muted { color:var(--muted); font-size:13px; }
+  .row2 { display:grid; grid-template-columns:2fr 1fr; gap:16px; }
+  #log { font:12.5px ui-monospace,Menlo,Consolas,monospace; color:var(--muted); max-height:180px; overflow:auto; white-space:pre-wrap; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--ok); margin-right:6px; }
+  .dead { color:var(--bad); }
+  table.dlq th:last-child, table.dlq td:last-child { text-align:left; padding-left:24px; }
+  @media (max-width:760px) { .tiles { grid-template-columns:repeat(2,1fr); } .row2 { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Conveyor</h1>
+  <p class="sub">A distributed job queue in Go on Redis: leases, heartbeats, fencing tokens, retries with backoff, a dead-letter queue and leader election.
+    This page reads the live cluster. <a href="https://github.com/TalariAnushka/conveyor">Source</a> · <a href="/metrics">Prometheus metrics</a></p>
+
+  <div class="tiles">
+    <div class="tile"><div class="label">Throughput (jobs/s)</div><div class="value" id="t-rate">–</div></div>
+    <div class="tile"><div class="label">Succeeded</div><div class="value" id="t-ok">–</div></div>
+    <div class="tile"><div class="label">Retried</div><div class="value" id="t-retry">–</div></div>
+    <div class="tile"><div class="label">Dead-lettered</div><div class="value" id="t-dead">–</div></div>
+    <div class="tile"><div class="label">API replicas seen</div><div class="value" id="t-nodes">–</div></div>
+  </div>
+
+  <div class="panel">
+    <h2>Try it</h2>
+    <div class="buttons">
+      <button data-n="100" data-type="sleep" data-payload='{"ms":300}'>Enqueue 100 jobs (300 ms each)</button>
+      <button data-n="50" data-type="flaky" data-payload='{"fail_rate":0.6}' data-attempts="3">Enqueue 50 flaky jobs (60% fail)</button>
+      <button data-n="100" data-type="echo" data-payload='{"hello":"world"}'>Enqueue 100 echo jobs</button>
+    </div>
+    <p class="muted">Flaky jobs fail at random, get retried with exponential backoff and jitter, and land in the dead-letter queue after 3 attempts. Jobs go to the <code>demo</code> queue.</p>
+  </div>
+
+  <div class="row2">
+    <div class="panel">
+      <h2>Jobs completed per second (last 2 minutes)</h2>
+      <canvas id="chart" width="900" height="280"></canvas>
+    </div>
+    <div class="panel">
+      <h2>Activity</h2>
+      <div id="log">Waiting for jobs…</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Queues <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:400" id="updated"></span></h2>
+    <table>
+      <thead><tr><th>Queue</th><th>Ready</th><th>Delayed</th><th>In flight</th><th>Dead</th><th>Enqueued</th><th>Succeeded</th><th>Retried</th><th>Reclaimed</th></tr></thead>
+      <tbody id="queues"><tr><td colspan="9" class="muted">Loading…</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Dead-letter queue: demo (latest 5)</h2>
+    <table class="dlq">
+      <thead><tr><th>Job</th><th>Type</th><th>Attempts</th><th>Last error</th></tr></thead>
+      <tbody id="dlq"><tr><td colspan="4" class="muted">Empty</td></tr></tbody>
+    </table>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => Number(n).toLocaleString();
+const nodes = new Set();
+const history = [];          // {t, succeeded}
+const rates = new Array(120).fill(0);
+let lastTick = null;
+
+function log(msg) {
+  const el = $("log");
+  if (el.textContent === "Waiting for jobs…") el.textContent = "";
+  el.textContent = new Date().toLocaleTimeString() + "  " + msg + "\n" + el.textContent;
+}
+
+function sum(qs, key) { return qs.reduce((a, q) => a + ((q.totals || {})[key] || 0), 0); }
+
+function draw() {
+  const c = $("chart"), ctx = c.getContext("2d"), W = c.width, H = c.height, pad = 28;
+  ctx.clearRect(0, 0, W, H);
+  const max = Math.max(5, ...rates) * 1.15;
+  ctx.strokeStyle = "#2a2f3a"; ctx.fillStyle = "#9aa3b2"; ctx.font = "20px system-ui"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 2; i++) {
+    const y = pad + (H - 2 * pad) * i / 2;
+    ctx.beginPath(); ctx.moveTo(60, y); ctx.lineTo(W, y); ctx.stroke();
+    ctx.fillText(Math.round(max * (1 - i / 2)), 4, y + 6);
+  }
+  ctx.beginPath(); ctx.strokeStyle = "#5b8cff"; ctx.lineWidth = 3;
+  rates.forEach((v, i) => {
+    const x = 60 + (W - 60) * i / (rates.length - 1), y = pad + (H - 2 * pad) * (1 - v / max);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke();
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/v1/queues", { cache: "no-store" });
+    const node = r.headers.get("x-conveyor-node"); if (node) nodes.add(node);
+    const qs = (await r.json()).queues || [];
+    const now = performance.now(), ok = sum(qs, "succeeded"), dead = sum(qs, "dead");
+    if (lastTick) {
+      const rate = Math.max(0, (ok - lastTick.ok) / ((now - lastTick.t) / 1000));
+      rates.push(rate); rates.shift();
+      $("t-rate").textContent = rate.toFixed(rate < 10 ? 1 : 0);
+      if (dead > lastTick.dead) log(`${dead - lastTick.dead} job(s) moved to the dead-letter queue`);
+    }
+    lastTick = { t: now, ok, dead };
+    $("t-ok").textContent = fmt(ok);
+    $("t-retry").textContent = fmt(sum(qs, "retried"));
+    $("t-dead").textContent = fmt(dead);
+    $("t-nodes").textContent = nodes.size;
+    $("updated").textContent = "· updated " + new Date().toLocaleTimeString();
+    $("queues").innerHTML = qs.length ? qs.map(q => `<tr><td>${q.queue}</td><td>${fmt(q.ready)}</td><td>${fmt(q.delayed)}</td><td>${fmt(q.inflight)}</td><td class="${q.dead ? "dead" : ""}">${fmt(q.dead)}</td><td>${fmt(q.totals.enqueued)}</td><td>${fmt(q.totals.succeeded)}</td><td>${fmt(q.totals.retried)}</td><td>${fmt(q.totals.reclaimed)}</td></tr>`).join("")
+      : `<tr><td colspan="9" class="muted">No queues yet. Enqueue some jobs above.</td></tr>`;
+    draw();
+  } catch (e) { $("updated").textContent = "· cannot reach the API"; }
+}
+
+async function pollDLQ() {
+  try {
+    const jobs = (await (await fetch("/v1/queues/demo/dead?limit=5", { cache: "no-store" })).json()).jobs || [];
+    const esc = s => String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    $("dlq").innerHTML = jobs.length ? jobs.map(j => `<tr><td><code title="${esc(j.id)}">…${esc(j.id).slice(-10)}</code></td><td>${esc(j.type)}</td><td>${j.attempts}/${j.max_attempts}</td><td>${esc(j.last_error)}</td></tr>`).join("")
+      : `<tr><td colspan="4" class="muted">Empty</td></tr>`;
+  } catch (e) {}
+}
+
+document.querySelectorAll("button[data-n]").forEach(btn => btn.onclick = async () => {
+  btn.disabled = true;
+  const n = +btn.dataset.n, payload = JSON.parse(btn.dataset.payload);
+  const jobs = Array.from({ length: n }, () => ({ queue: "demo", type: btn.dataset.type, payload, max_attempts: +(btn.dataset.attempts || 3) }));
+  try {
+    const t0 = performance.now();
+    const r = await fetch("/v1/jobs/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jobs }) });
+    const node = r.headers.get("x-conveyor-node"); if (node) nodes.add(node);
+    if (r.ok) log(`enqueued ${n} ${btn.dataset.type} jobs in ${Math.round(performance.now() - t0)} ms via ${node || "api"}`);
+    else if (r.status === 429) log("slow down: the demo is rate limited per visitor");
+    else log("enqueue failed: " + ((await r.json().catch(() => ({}))).error || r.status));
+  } catch (e) { log("enqueue failed: " + e); }
+  setTimeout(() => btn.disabled = false, 1500);
+});
+
+poll(); pollDLQ();
+setInterval(poll, 1000);
+setInterval(pollDLQ, 3000);
+</script>
+</body>
+</html>

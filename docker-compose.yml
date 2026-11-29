@@ -31,7 +31,7 @@ services:
     entrypoint: ["/usr/local/bin/worker"]
     environment:
       REDIS_ADDR: redis:6379
-      QUEUES: default,emails,llm
+      QUEUES: default,demo,emails,llm
       CONCURRENCY: "16"
       VISIBILITY_TIMEOUT: 15s
       GROQ_API_KEY: ${GROQ_API_KEY:-}

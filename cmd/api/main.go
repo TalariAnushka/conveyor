@@ -20,8 +20,12 @@ func main() {
 	b := config.Broker()
 	host, _ := os.Hostname()
 	srv := &http.Server{
-		Addr:              config.Str("ADDR", ":8080"),
-		Handler:           api.New(b, config.Str("NODE_ID", host)).Handler(),
+		Addr: config.Str("ADDR", ":8080"),
+		Handler: api.NewWithOptions(b, config.Str("NODE_ID", host), api.Options{
+			AdminToken:   os.Getenv("ADMIN_TOKEN"),
+			PublicTypes:  config.List("PUBLIC_TYPES", []string{"echo", "sleep", "flaky"}),
+			PublicQueues: config.List("PUBLIC_QUEUES", []string{"default", "demo"}),
+		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,

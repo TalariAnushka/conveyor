@@ -38,6 +38,7 @@ func Sleep(ctx context.Context, j *broker.Job) (json.RawMessage, error) {
 		MS int `json:"ms"`
 	}
 	_ = json.Unmarshal(j.Payload, &p)
+	p.MS = max(0, min(p.MS, 60_000)) // at most a minute, so nobody can park workers
 	select {
 	case <-time.After(time.Duration(p.MS) * time.Millisecond):
 		return json.RawMessage(fmt.Sprintf(`{"slept_ms":%d}`, p.MS)), nil

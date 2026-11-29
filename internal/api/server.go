@@ -4,32 +4,99 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
+	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/TalariAnushka/conveyor/internal/broker"
 	"github.com/TalariAnushka/conveyor/internal/metrics"
 )
 
+//go:embed dashboard.html
+var dashboardHTML []byte
+
+// Options controls who may do what. The zero value leaves the API fully open,
+// which is what you want on a laptop.
+type Options struct {
+	// AdminToken, when set, is required (as "Authorization: Bearer <token>")
+	// for anything that is not a public action. Reads stay open.
+	AdminToken string
+	// PublicTypes and PublicQueues list the job types and queues anyone may
+	// enqueue to without the token, so a public demo cannot reach jobs that
+	// cost money (llm.summarize) or retry dead jobs.
+	PublicTypes  []string
+	PublicQueues []string
+	// MaxBatch caps POST /v1/jobs/batch (default 500; 100 for public callers).
+	MaxBatch int
+}
+
 // Server holds the HTTP handlers.
 type Server struct {
 	b      *broker.Broker
 	nodeID string
+	opt    Options
 }
 
-// New creates a server. nodeID is echoed in the X-Conveyor-Node header so
-// you can see load balancing across replicas.
-func New(b *broker.Broker, nodeID string) *Server { return &Server{b: b, nodeID: nodeID} }
+// New creates an open server. nodeID is echoed in the X-Conveyor-Node header
+// so you can see load balancing across replicas.
+func New(b *broker.Broker, nodeID string) *Server { return NewWithOptions(b, nodeID, Options{}) }
+
+// NewWithOptions creates a server with an access policy.
+func NewWithOptions(b *broker.Broker, nodeID string, opt Options) *Server {
+	if opt.MaxBatch <= 0 {
+		opt.MaxBatch = 500
+	}
+	return &Server{b: b, nodeID: nodeID, opt: opt}
+}
+
+// isAdmin reports whether the request may do anything.
+func (s *Server) isAdmin(r *http.Request) bool {
+	if s.opt.AdminToken == "" {
+		return true
+	}
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && subtle.ConstantTimeCompare([]byte(got), []byte(s.opt.AdminToken)) == 1
+}
+
+// publicLimits are applied to jobs enqueued without the admin token.
+const (
+	publicMaxAttempts  = 10
+	publicMaxDelaySecs = 3600
+	publicMaxBatch     = 100
+)
+
+// checkPublic returns an error if a non-admin caller may not enqueue req.
+func (s *Server) checkPublic(req *broker.EnqueueRequest) error {
+	if !slices.Contains(s.opt.PublicTypes, req.Type) {
+		return fmt.Errorf("job type %q needs the admin token (public types: %s)",
+			req.Type, strings.Join(s.opt.PublicTypes, ", "))
+	}
+	if !slices.Contains(s.opt.PublicQueues, req.Queue) {
+		return fmt.Errorf("queue %q needs the admin token (public queues: %s)",
+			req.Queue, strings.Join(s.opt.PublicQueues, ", "))
+	}
+	if req.MaxAttempts > publicMaxAttempts || req.DelaySeconds > publicMaxDelaySecs {
+		return fmt.Errorf("public jobs allow max_attempts <= %d and delay_seconds <= %d",
+			publicMaxAttempts, publicMaxDelaySecs)
+	}
+	return nil
+}
 
 // Handler returns the routed http.Handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.dashboard)
 	mux.HandleFunc("POST /v1/jobs", s.enqueue)
+	mux.HandleFunc("POST /v1/jobs/batch", s.enqueueBatch)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.getJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/retry", s.retryDead)
 	mux.HandleFunc("GET /v1/queues", s.queues)
@@ -90,6 +157,12 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !s.isAdmin(r) {
+		if err := s.checkPublic(&req); err != nil {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 	job, created, err := s.b.Enqueue(r.Context(), req)
 	if err != nil {
 		s.brokerErr(w, err)
@@ -113,7 +186,63 @@ func (s *Server) getJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, j)
 }
 
+// enqueueBatch accepts {"jobs": [...]} and enqueues each one. Every job is
+// validated before any is stored, so a bad batch stores nothing. Each job is
+// enqueued atomically on its own; the batch as a whole is not a transaction.
+func (s *Server) enqueueBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Jobs []broker.EnqueueRequest `json:"jobs"`
+	}
+	body := http.MaxBytesReader(w, r.Body, 8<<20) // 8 MiB for the whole batch
+	if err := json.NewDecoder(body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return
+	}
+	admin := s.isAdmin(r)
+	limit := s.opt.MaxBatch
+	if !admin {
+		limit = min(limit, publicMaxBatch)
+	}
+	if len(req.Jobs) == 0 || len(req.Jobs) > limit {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("send between 1 and %d jobs", limit))
+		return
+	}
+	for i := range req.Jobs {
+		if err := req.Jobs[i].Validate(); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("job %d: %v", i, err))
+			return
+		}
+		if !admin {
+			if err := s.checkPublic(&req.Jobs[i]); err != nil {
+				writeErr(w, http.StatusForbidden, fmt.Sprintf("job %d: %v", i, err))
+				return
+			}
+		}
+	}
+	ids := make([]string, 0, len(req.Jobs))
+	for _, jr := range req.Jobs {
+		job, _, err := s.b.Enqueue(r.Context(), jr)
+		if err != nil {
+			s.brokerErr(w, err)
+			return
+		}
+		metrics.JobsEnqueued.Inc(job.Queue, job.Type)
+		ids = append(ids, job.ID)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ids": ids})
+}
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(dashboardHTML)
+}
+
 func (s *Server) retryDead(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(r) {
+		writeErr(w, http.StatusForbidden, "retrying dead jobs needs the admin token")
+		return
+	}
 	j, err := s.b.RetryDead(r.Context(), r.PathValue("id"))
 	if err != nil {
 		s.brokerErr(w, err)
